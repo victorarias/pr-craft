@@ -47,9 +47,9 @@ BLOATED = "## Summary\n\n" + ("This change updates the ingestion worker so that 
     "\n## Testing\n\n- Unit tests pass\n- Linters pass\n"
 
 
-def run_hook(command, cwd=None, env_extra=None):
+def run_hook(command, cwd=None, env_extra=None, tool_name="Bash"):
     env = {"PATH": PLAIN_PATH, **(env_extra or {})}
-    event = {"session_id": "t", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+    event = {"session_id": "t", "hook_event_name": "PreToolUse", "tool_name": tool_name,
              "tool_input": {"command": command}, "cwd": str(cwd or tempfile.gettempdir())}
     proc = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=json.dumps(event),
                           capture_output=True, text=True, env=env, timeout=30)
@@ -158,6 +158,38 @@ class OtherCommandsAllowed(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=json.dumps(event),
                               capture_output=True, text=True, env={"PATH": PLAIN_PATH})
         self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+
+
+class CodexPayloads(unittest.TestCase):
+    BAD = "Adds retries — safely.\n\n## Testing\nok\n"
+    GOOD = "Retries uploads that fail with a 503, up to three times.\n"
+
+    def test_argv_list_payloads(self):
+        for argv in (["bash", "-lc", "gh pr create -b \"$B\""], ["sh", "-c", "gh pr create -b \"$B\""],
+                     ["gh", "pr", "create", "-b", None]):
+            for body, denied in ((self.BAD, True), (self.GOOD, False)):
+                cmd = [body if a is None else a.replace('"$B"', "'" + body + "'") for a in argv]
+                with self.subTest(argv=argv[:2], denied=denied):
+                    self.assertEqual(run_hook(cmd)[0] is not None, denied)
+
+    def test_shell_tool_names_other_than_bash(self):
+        for name in ("shell", "local_shell", "exec_command"):
+            with self.subTest(tool_name=name):
+                self.assertIsNotNone(run_hook(f"gh pr create -b '{self.BAD}'", tool_name=name)[0])
+                self.assertIsNone(run_hook(f"gh pr create -b '{self.GOOD}'", tool_name=name)[0])
+
+    def test_tools_without_a_command_are_allowed(self):
+        for tool_input in ({"content": "gh pr create -b '## Testing'"}, {"command": None}, {"command": 7}, None):
+            event = {"tool_name": "Write", "tool_input": tool_input}
+            proc = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=json.dumps(event),
+                                  capture_output=True, text=True, env={"PATH": PLAIN_PATH})
+            with self.subTest(tool_input=tool_input):
+                self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+
+    def test_codex_skill_stays_manual_only(self):
+        text = (ROOT / "plugin/skills/pr-craft/agents/openai.yaml").read_text()
+        self.assertRegex(text, r"(?m)^policy:\n  allow_implicit_invocation: false$")
+        self.assertIn("interface:", text)
 
 
 class Rules(unittest.TestCase):

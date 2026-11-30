@@ -572,15 +572,29 @@ def _unwritten_note(entry):
             f"\"{first[:80]}\". Write the whole body again; do not edit that file.")
 
 
+def _command_text(tool_input):
+    """The shell command of a hook payload: a string, or an argv list as Codex sends it."""
+    command = (tool_input or {}).get("command")
+    if isinstance(command, str):
+        return command
+    if isinstance(command, list) and all(isinstance(a, str) for a in command):
+        import shlex
+        if (len(command) == 3 and os.path.basename(command[0]) in ("bash", "sh", "zsh")
+                and command[1] in ("-c", "-lc")):
+            return command[2]
+        return shlex.join(command)
+    return ""
+
+
 def hook_main(stdin, env):
     raw = stdin.read()
     if env.get("PR_CRAFT_SKIP") == "1" or "gh" not in raw:
         return 0
     try:
         event = json.loads(raw)
-        if event.get("tool_name", "Bash") != "Bash":
+        command = _command_text(event.get("tool_input"))
+        if not command:
             return 0
-        command = (event.get("tool_input") or {}).get("command") or ""
         cwd = event.get("cwd") or os.getcwd()
         reasons = []
         try:

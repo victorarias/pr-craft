@@ -1,0 +1,7 @@
+interface:
+  display_name: "PR craft"
+  short_description: "Write pull request descriptions a reviewer can read quickly"
+  default_prompt: "Use $pr-craft to write the description for this pull request."
+
+policy:
+  allow_implicit_invocation: false
