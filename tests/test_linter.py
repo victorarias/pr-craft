@@ -355,6 +355,64 @@ class HookBehavior(unittest.TestCase):
             git("commit", "-qam", "bigger change")
             self.assertIsNone(run_hook(f"gh pr create --base trunk -b '{body}'", cwd=tmp)[0])
 
+    def test_commit_in_the_same_command_counts_pending_work(self):
+        body = "## Summary\\n\\nAdds a file."
+        create = f"gh pr create --base trunk --title t --body \"{body}\""
+        committing = f'git add -A && git commit -qm change && {create}'
+        with tempfile.TemporaryDirectory() as tmp:
+            git = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True,
+                                            env={"PATH": PLAIN_PATH, "HOME": tmp,
+                                                 "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            git("init", "-q", "-b", "trunk")
+            Path(tmp, "a.txt").write_text("x\n")
+            git("add", "."); git("commit", "-qm", "base")
+            git("checkout", "-qb", "feat")
+            Path(tmp, "big.txt").write_text("".join(f"{i}\n" for i in range(300)))
+            # C1: a 300-line change committed in the same command is not a few paragraphs.
+            self.assertIsNone(run_hook(committing, cwd=tmp)[0])
+            # C3: without a commit, the uncommitted file is not in the PR yet.
+            denied, _ = run_hook(create, cwd=tmp)
+            self.assertIn("0 changed lines", denied["permissionDecisionReason"])
+            # Other ways to commit are recognised the same way.
+            self.assertIsNone(run_hook(f"git add -A && git -C . -c user.name=t commit -qm c && {create}",
+                                       cwd=tmp)[0])
+            # C2: a 10-line untracked file is still a small diff.
+            os.remove(Path(tmp, "big.txt"))
+            Path(tmp, "new.txt").write_text("".join(f"{i}\n" for i in range(10)))
+            denied, _ = run_hook(committing, cwd=tmp)
+            self.assertIn("small-diff-heading", denied["permissionDecisionReason"])
+            self.assertIn("(10 changed lines)", denied["permissionDecisionReason"])
+            # Tracked edits count too, added to untracked lines.
+            Path(tmp, "a.txt").write_text("y\n")
+            denied, _ = run_hook(committing, cwd=tmp)
+            self.assertIn("(12 changed lines)", denied["permissionDecisionReason"])
+            # Binary files and ignored files add nothing.
+            Path(tmp, "blob.bin").write_bytes(b"\0" * 5000 + b"\n" * 500)
+            Path(tmp, ".gitignore").write_text("log.txt\n")
+            Path(tmp, "log.txt").write_text("x\n" * 500)
+            denied, _ = run_hook(committing, cwd=tmp)
+            self.assertIn("(13 changed lines)", denied["permissionDecisionReason"])
+
+    def test_unstaged_reversions_do_not_hide_what_a_commit_keeps(self):
+        body = "## Summary\\n\\nAdds a file."
+        with tempfile.TemporaryDirectory() as tmp:
+            git = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True,
+                                            env={"PATH": PLAIN_PATH, "HOME": tmp,
+                                                 "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            git("init", "-q", "-b", "trunk")
+            Path(tmp, "a.txt").write_text("x\n")
+            git("add", "."); git("commit", "-qm", "base")
+            git("checkout", "-qb", "feat")
+            Path(tmp, "big.txt").write_text("".join(f"{i}\n" for i in range(300)))
+            git("add", "."); git("commit", "-qm", "big")
+            Path(tmp, "one.txt").write_text("x\n")
+            git("add", "one.txt")
+            Path(tmp, "big.txt").write_text("")  # unstaged: undoes the committed 300 lines
+            cmd = f'git commit -qm staged && gh pr create --base trunk --title t --body "{body}"'
+            self.assertIsNone(run_hook(cmd, cwd=tmp)[0])  # the PR is 301 lines
+
     def test_skip_env(self):
         cmd = "gh pr create -b '## Testing\n'"
         self.assertIsNotNone(run_hook(cmd)[0])
