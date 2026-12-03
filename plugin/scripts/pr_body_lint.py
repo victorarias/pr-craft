@@ -423,6 +423,16 @@ def _gh_pr_action(cmd):
     return None, []
 
 
+def _is_git_commit(cmd):
+    """True for `git [global options] commit ...`."""
+    if not cmd or os.path.basename(cmd[0]) != "git":
+        return False
+    args, i = cmd[1:], 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in ("-C", "-c") else 1
+    return i < len(args) and args[i] == "commit"
+
+
 def _flag_value(args, names):
     """Return the last value of the given flags, supporting --flag=value."""
     value = None
@@ -457,12 +467,14 @@ def _stdin_heredoc(cmd, bodies):
 
 def find_pr_bodies(command, cwd, env):
     """Return a list of dicts for each gh pr create/edit in the command:
-    {action, body (str or None), source, base, cwd, skip}."""
+    {action, body (str or None), source, base, cwd, skip, commits}. commits is True when
+    a `git commit` runs earlier in the command, so its work is not in HEAD yet."""
     if "gh" not in command or "pr" not in command:
         return []
     text, bodies = _extract_heredocs(command)
     written = {}  # path as written in the command -> content
     found = []
+    commits = False
     for pipeline in _simple_commands(_tokenize(text)):
         stdout_of_prev = None
         for cmd in pipeline:
@@ -471,6 +483,7 @@ def find_pr_bodies(command, cwd, env):
                 continue
             name = os.path.basename(cmd[0])
             heredoc = _stdin_heredoc(cmd, bodies)
+            commits = commits or _is_git_commit(cmd)
             if name == "cd" and len(cmd) > 1:
                 target = os.path.expanduser(cmd[1].replace("${PWD}", cwd).replace("$PWD", cwd))
                 target = os.path.join(cwd, target)
@@ -486,8 +499,8 @@ def find_pr_bodies(command, cwd, env):
                 continue
             action, args = _gh_pr_action(cmd)
             if action:
-                found.append(_resolve(action, args, assigns, heredoc, stdout_of_prev,
-                                      written, bodies, cwd, env))
+                found.append({**_resolve(action, args, assigns, heredoc, stdout_of_prev,
+                                         written, bodies, cwd, env), "commits": commits})
             stdout_of_prev = None
     return found
 
@@ -527,8 +540,12 @@ def _resolve(action, args, assigns, heredoc, piped, written, bodies, cwd, env):
 # Diff size
 
 
-def changed_lines(cwd, base):
-    """Lines added plus removed between the PR base and HEAD, or None."""
+def changed_lines(cwd, base, pending=False):
+    """Lines added plus removed between the PR base and HEAD, or None.
+
+    With pending, count the work a commit in the same command will add: the working
+    tree against the merge base, plus untracked files, which `git add` would pick up.
+    """
     import re
     import subprocess
 
@@ -539,6 +556,12 @@ def changed_lines(cwd, base):
             return None
         return p.stdout.strip() if p.returncode == 0 else None
 
+    def shortstat(*a):
+        stat = git("diff", "--shortstat", *a)
+        if stat is None:
+            return None
+        return sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+
     candidates = []
     if base:
         candidates += [f"origin/{base}", base]
@@ -547,11 +570,38 @@ def changed_lines(cwd, base):
         candidates.append(head)
     candidates += ["origin/main", "origin/master"]
     for ref in candidates:
-        stat = git("diff", "--shortstat", f"{ref}...HEAD")
-        if stat is not None:
-            nums = [int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat)]
-            return sum(nums)
+        if not pending:
+            total = shortstat(f"{ref}...HEAD")
+            if total is not None:
+                return total
+            continue
+        merge_base = git("merge-base", ref, "HEAD")
+        total = shortstat(merge_base) if merge_base else None
+        if total is not None:
+            return total + _untracked_lines(cwd, git, limit=BUDGETS[-2][1] - total)
     return None
+
+
+def _untracked_lines(cwd, git, limit):
+    """Lines in untracked, not-ignored text files. Stops once past limit, where the
+    diff bucket is `large` whatever the exact count."""
+    names = git("ls-files", "--others", "--exclude-standard", "-z") or ""
+    count = 0
+    for name in filter(None, names.split("\0")):
+        if count > limit:
+            break
+        full = os.path.join(cwd, name)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        with open(full, "rb") as f:
+            if b"\0" in f.read(8000):
+                continue
+            f.seek(0)
+            for _ in f:
+                count += 1
+                if count > limit:
+                    break
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +656,7 @@ def hook_main(stdin, env):
         for entry in entries:
             if entry["skip"] or entry["body"] is None:
                 continue
-            result = lint(entry["body"], changed_lines(entry["cwd"], entry["base"]), env)
+            result = lint(entry["body"], changed_lines(entry["cwd"], entry["base"], entry["commits"]), env)
             if result["decision"] == "deny":
                 reasons.append(format_reason(result, entry["source"]) + _unwritten_note(entry))
     except Unreadable as e:
