@@ -394,6 +394,25 @@ class HookBehavior(unittest.TestCase):
             denied, _ = run_hook(committing, cwd=tmp)
             self.assertIn("(13 changed lines)", denied["permissionDecisionReason"])
 
+    def test_unstaged_reversions_do_not_hide_what_a_commit_keeps(self):
+        body = "## Summary\\n\\nAdds a file."
+        with tempfile.TemporaryDirectory() as tmp:
+            git = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True,
+                                            env={"PATH": PLAIN_PATH, "HOME": tmp,
+                                                 "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            git("init", "-q", "-b", "trunk")
+            Path(tmp, "a.txt").write_text("x\n")
+            git("add", "."); git("commit", "-qm", "base")
+            git("checkout", "-qb", "feat")
+            Path(tmp, "big.txt").write_text("".join(f"{i}\n" for i in range(300)))
+            git("add", "."); git("commit", "-qm", "big")
+            Path(tmp, "one.txt").write_text("x\n")
+            git("add", "one.txt")
+            Path(tmp, "big.txt").write_text("")  # unstaged: undoes the committed 300 lines
+            cmd = f'git commit -qm staged && gh pr create --base trunk --title t --body "{body}"'
+            self.assertIsNone(run_hook(cmd, cwd=tmp)[0])  # the PR is 301 lines
+
     def test_skip_env(self):
         cmd = "gh pr create -b '## Testing\n'"
         self.assertIsNotNone(run_hook(cmd)[0])

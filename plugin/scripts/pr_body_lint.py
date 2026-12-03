@@ -543,8 +543,9 @@ def _resolve(action, args, assigns, heredoc, piped, written, bodies, cwd, env):
 def changed_lines(cwd, base, pending=False):
     """Lines added plus removed between the PR base and HEAD, or None.
 
-    With pending, count the work a commit in the same command will add: the working
-    tree against the merge base, plus untracked files, which `git add` would pick up.
+    With pending, count the work a commit in the same command will add: the larger of the
+    working tree and the index against the merge base, plus untracked files, which
+    `git add` would pick up.
     """
     import re
     import subprocess
@@ -576,7 +577,9 @@ def changed_lines(cwd, base, pending=False):
                 return total
             continue
         merge_base = git("merge-base", ref, "HEAD")
-        total = shortstat(merge_base) if merge_base else None
+        # The commit takes the index, or the working tree after `git add` or `commit -a`.
+        sizes = [shortstat(merge_base), shortstat("--cached", merge_base)] if merge_base else [None]
+        total = None if None in sizes else max(sizes)
         if total is not None:
             return total + _untracked_lines(cwd, git, limit=BUDGETS[-2][1] - total)
     return None
